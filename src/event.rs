@@ -382,6 +382,9 @@ pub enum Event {
     /// A resize event with new dimensions after resize (columns, rows).
     /// **Note** that resize events can occur in batches.
     Resize(u16, u16),
+    /// A response to CSI 16 t: the terminal cell width and height in pixels.
+    /// Zero dimensions mean that the terminal could not supply a usable size.
+    CellSize(u16, u16),
 }
 
 impl_is_variant! {
@@ -393,6 +396,7 @@ impl_is_variant! {
         #[cfg(feature = "bracketed-paste")]
         Paste(..) => is_paste,
         Resize(..) => is_resize,
+        CellSize(..) => is_cell_size,
     }
 }
 
