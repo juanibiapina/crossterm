@@ -51,7 +51,7 @@ bitflags! {
 /// Build one with [`KeyEvent::new`] and the `with_*` methods. More fields may be added in minor
 /// releases, so struct literals and exhaustive patterns are not available outside crossterm.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, PartialOrd, Ord, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct KeyEvent {
     /// The key itself.
@@ -70,6 +70,18 @@ pub struct KeyEvent {
     /// Only set if [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled with
     /// [`PushKeyboardEnhancementFlags`].
     pub state: KeyEventState,
+    #[cfg(feature = "base-layout-key")]
+    /// The base layout character and its modifiers, when reported by the terminal.
+    ///
+    /// With Kitty's [`KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS`], a Russian
+    /// Ctrl+с can report `('c', KeyModifiers::CONTROL)` here. The modifiers
+    /// include Shift even when the active layout's shifted character in
+    /// [`code`](Self::code) consumes it. Comparisons and hashing use the active key.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub base_layout: Option<(char, KeyModifiers)>,
 }
 
 impl KeyEvent {
@@ -90,12 +102,7 @@ impl KeyEvent {
     /// assert_eq!(event.kind, KeyEventKind::Press);
     /// ```
     pub const fn new(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent {
-            code,
-            modifiers,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::empty(),
-        }
+        Self::new_with_kind(code, modifiers, KeyEventKind::Press)
     }
 
     /// Creates a key event with the given code, modifiers and kind, and an empty state.
@@ -104,12 +111,7 @@ impl KeyEvent {
         modifiers: KeyModifiers,
         kind: KeyEventKind,
     ) -> KeyEvent {
-        KeyEvent {
-            code,
-            modifiers,
-            kind,
-            state: KeyEventState::empty(),
-        }
+        Self::new_with_kind_and_state(code, modifiers, kind, KeyEventState::empty())
     }
 
     /// Creates a key event with every field given.
@@ -124,7 +126,13 @@ impl KeyEvent {
             modifiers,
             kind,
             state,
+            #[cfg(feature = "base-layout-key")]
+            base_layout: None,
         }
+    }
+
+    fn parts(self) -> (KeyCode, KeyModifiers, KeyEventKind, KeyEventState) {
+        (self.code, self.modifiers, self.kind, self.state)
     }
 
     /// Returns this key event with its kind replaced.
@@ -195,33 +203,13 @@ impl KeyEvent {
 
 impl From<KeyCode> for KeyEvent {
     fn from(code: KeyCode) -> Self {
-        KeyEvent {
-            code,
-            modifiers: KeyModifiers::empty(),
-            kind: KeyEventKind::Press,
-            state: KeyEventState::empty(),
-        }
+        Self::new(code, KeyModifiers::empty())
     }
 }
 
 impl PartialEq for KeyEvent {
     fn eq(&self, other: &KeyEvent) -> bool {
-        let KeyEvent {
-            code: lhs_code,
-            modifiers: lhs_modifiers,
-            kind: lhs_kind,
-            state: lhs_state,
-        } = self.normalize_case();
-        let KeyEvent {
-            code: rhs_code,
-            modifiers: rhs_modifiers,
-            kind: rhs_kind,
-            state: rhs_state,
-        } = other.normalize_case();
-        (lhs_code == rhs_code)
-            && (lhs_modifiers == rhs_modifiers)
-            && (lhs_kind == rhs_kind)
-            && (lhs_state == rhs_state)
+        self.normalize_case().parts() == other.normalize_case().parts()
     }
 }
 
@@ -229,16 +217,19 @@ impl Eq for KeyEvent {}
 
 impl Hash for KeyEvent {
     fn hash<H: Hasher>(&self, hash_state: &mut H) {
-        let KeyEvent {
-            code,
-            modifiers,
-            kind,
-            state,
-        } = self.normalize_case();
-        code.hash(hash_state);
-        modifiers.hash(hash_state);
-        kind.hash(hash_state);
-        state.hash(hash_state);
+        self.normalize_case().parts().hash(hash_state);
+    }
+}
+
+impl PartialOrd for KeyEvent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeyEvent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.parts().cmp(&other.parts())
     }
 }
 
