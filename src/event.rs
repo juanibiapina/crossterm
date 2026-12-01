@@ -172,8 +172,10 @@ mod key_event;
 mod modifiers;
 mod mouse;
 
+#[cfg(all(unix, feature = "event-stream"))]
+pub use stream::ColorReportHandoff;
 #[cfg(feature = "event-stream")]
-pub use stream::EventStream;
+pub use stream::{EventStream, TerminalEvent, TerminalEventStream};
 
 #[cfg(feature = "bracketed-paste")]
 pub use commands::{DisableBracketedPaste, EnableBracketedPaste};

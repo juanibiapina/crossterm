@@ -75,6 +75,7 @@ signal-hook-mio = { version = "0.3", features = ["support-v1_0"], optional = tru
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", default-features = false, features = ["pty", "process"] }
+libc = "0.2"
 
 [dev-dependencies]
 futures = "0.3"
