@@ -6,7 +6,8 @@
 //! Escape followed by [ ? is a split DECRPM or DA1 reply.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
 //! startup-reader handoff. After the keyboard deadline (the end of the read),
-//! only an OSC selector can still claim a key held for a startup or live reply.
+//! only an OSC selector or ESC [ ? can still claim a key held for a startup or
+//! live reply.
 //! Completed replies (including unsupported ones) still take the normal path.
 
 use std::time::{Duration, Instant};
@@ -185,8 +186,9 @@ impl Parser {
 
     pub(super) fn interrupt_pending_osc(&mut self, byte: u8) {
         if self.startup_colors.held_key.is_some() {
-            // After a keyboard timeout only an OSC selector can continue the
-            // prefix. This includes duplicate replies and other OSC commands.
+            // After a keyboard timeout only an OSC selector or ESC [ ? can
+            // continue the prefix. This includes duplicate replies and other
+            // OSC commands.
             match (self.buffer.as_slice(), byte) {
                 (b"\x1b", b']') | ([0x1b, b']', ..], b'0'..=b'9') => {}
                 (b"\x1b", b'[') if self.color_reply_deadline().is_some() => {}
@@ -273,7 +275,7 @@ impl Parser {
     pub(super) fn finish_pending_escape(&mut self) -> Option<InternalEvent> {
         if self.pending_escape_expired() {
             if let Some(deadline) = self.color_reply_deadline() {
-                // The reader observed an idle gap. Remember the key it would
+                // The reader consumed all queued input. Remember the key it would
                 // have emitted, even if another fragment arrives before expiry.
                 self.startup_colors.held_key = Some(self.pending_key());
                 self.pending_escape_deadline = Some(deadline);

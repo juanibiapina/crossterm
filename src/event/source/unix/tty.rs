@@ -546,7 +546,7 @@ mod cell_size_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Instant, Parser, UnixInternalEventSource};
+    use super::{Duration, Parser, UnixInternalEventSource};
     use crate::event::{Event, InputDiscardStatus, InternalEvent, KeyCode, source::EventSource};
     use crate::terminal::sys::file_descriptor::FileDesc;
     use std::{io::Write, os::unix::net::UnixStream};
@@ -603,7 +603,6 @@ mod tests {
         for suffix in *b"y1" {
             let mut parser = Parser::default();
             parser.buffer_external_input(b"\x1b");
-            parser.pending_escape_deadline = Some(Instant::now());
 
             assert_eq!(
                 parser.discard_buffered_input(),
@@ -927,7 +926,6 @@ mod tests {
     fn expired_buffered_escape_reads_already_available_continuation_first() {
         let (mut source, mut writer) = source_with_input();
         source.parser.buffer_external_input(b"\x1b");
-        source.parser.pending_escape_deadline = Some(Instant::now());
         writer.write_all(b"[A").unwrap();
 
         assert_eq!(
@@ -955,7 +953,6 @@ mod tests {
     fn expired_buffered_escape_remains_usable_without_a_continuation() {
         let (mut source, _writer) = source_with_input();
         source.parser.buffer_external_input(b"\x1b");
-        source.parser.pending_escape_deadline = Some(Instant::now());
 
         assert_eq!(
             source.try_read(Some(Duration::ZERO)).unwrap(),
