@@ -1,8 +1,10 @@
-//! A legacy Alt+] key and an OSC reply both begin with ESC ]. Use the Escape
-//! ambiguity window until a numeric selector and semicolon identify a reply.
+//! A legacy Alt+] key and an OSC reply both begin with ESC ]. With no reply
+//! outstanding, a lone ESC or ESC ] at the end of a read is a key: the reader
+//! has already consumed every queued byte, so nothing else can follow it.
+//! While a startup or live reply is outstanding, the key is held instead.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
-//! startup-reader handoff. After the keyboard deadline, only an OSC
-//! selector can still claim a key held for a startup or live reply.
+//! startup-reader handoff. After the keyboard deadline (the end of the read),
+//! only an OSC selector can still claim a key held for a startup or live reply.
 //! Completed replies (including unsupported ones) still take the normal path.
 
 use std::time::{Duration, Instant};
@@ -11,7 +13,6 @@ use crate::event::{Event, InternalEvent, KeyCode, KeyEvent, KeyModifiers};
 
 use super::Parser;
 
-const ESCAPE_TIMEOUT: Duration = Duration::from_millis(20);
 // Match the foreground/background color query budget after the OSC header.
 const OSC_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -118,7 +119,8 @@ impl Parser {
             [0x1b, b']', ..] if self.replayed_color_prefix || self.has_osc_selector() => {
                 OSC_REPLY_TIMEOUT
             }
-            [0x1b] | [0x1b, b']', ..] => ESCAPE_TIMEOUT,
+            // No reply can follow: resolve the key at the end of this read.
+            [0x1b] | [0x1b, b']', ..] => Duration::ZERO,
             _ => return,
         };
         self.pending_escape_deadline = Some(Instant::now() + delay);
@@ -343,10 +345,16 @@ mod tests {
                 writer.write_all(queued).unwrap();
                 reader.buffer_input(replayed, &mut Default::default());
                 for digit in slot.to_string().bytes() {
-                    assert_eq!(reader.try_read(Some(ESCAPE_TIMEOUT * 3)).unwrap(), None);
+                    assert_eq!(
+                        reader.try_read(Some(Duration::from_millis(60))).unwrap(),
+                        None
+                    );
                     writer.write_all(&[digit]).unwrap();
                 }
-                assert_eq!(reader.try_read(Some(ESCAPE_TIMEOUT * 3)).unwrap(), None);
+                assert_eq!(
+                    reader.try_read(Some(Duration::from_millis(60))).unwrap(),
+                    None
+                );
                 writer.write_all(b";rgb:ff/00/00").unwrap();
                 writer.write_all(terminator).unwrap();
                 writer.write_all(b"m\x1b]").unwrap();
@@ -393,6 +401,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lone_escape_is_delivered_without_waiting() {
+        for (input, expected) in [
+            (
+                b"\x1b".as_slice(),
+                InternalEvent::Event(Event::Key(KeyCode::Esc.into())),
+            ),
+            (b"\x1b]", alt_bracket()),
+        ] {
+            let (mut reader, mut writer) = super::super::tests::source_with_input();
+            writer.write_all(input).unwrap();
+            assert_eq!(
+                reader.try_read(Some(Duration::ZERO)).unwrap(),
+                Some(expected),
+                "input {input:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "event-stream")]
     #[test]
     fn live_color_query_preserves_typing_and_interrupts_after_escape() {
@@ -432,7 +459,10 @@ mod tests {
             reader.try_read(Some(Duration::from_secs(1))).unwrap(),
             Some(InternalEvent::ColorSchemeReporting(1))
         );
-        assert_eq!(reader.try_read(Some(ESCAPE_TIMEOUT * 3)).unwrap(), None);
+        assert_eq!(
+            reader.try_read(Some(Duration::from_millis(60))).unwrap(),
+            None
+        );
         writer
             .write_all(b"11;rgb:ff/ff/ff\x07\x1b[?2031;1$y\x1b]")
             .unwrap();
@@ -605,7 +635,10 @@ mod startup_color_tests {
                 Duration::from_secs(1),
                 &mut Default::default(),
             );
-            assert_eq!(reader.try_read(Some(ESCAPE_TIMEOUT * 3)).unwrap(), None);
+            assert_eq!(
+                reader.try_read(Some(Duration::from_millis(60))).unwrap(),
+                None
+            );
             writer.write_all(text.as_bytes()).unwrap();
             for byte in b"\x1b".iter().chain(text.as_bytes()) {
                 assert_eq!(

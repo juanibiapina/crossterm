@@ -588,12 +588,9 @@ mod tests {
     }
 
     #[test]
-    fn standalone_buffered_escape_is_emitted_after_its_ambiguity_window() {
+    fn standalone_buffered_escape_is_emitted_at_the_end_of_its_read() {
         let mut parser = Parser::default();
         parser.buffer_external_input(b"\x1b");
-        assert_eq!(parser.finish_pending_escape(), None);
-
-        parser.pending_escape_deadline = Some(Instant::now());
         assert_eq!(
             parser.finish_pending_escape(),
             Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))

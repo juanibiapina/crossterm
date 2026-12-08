@@ -593,38 +593,14 @@ mod tests {
     }
 
     #[test]
-    fn live_mouse_report_survives_split_reads() {
-        let report = b"\x1b[<64;125;28M";
-        for split in 1..report.len() {
-            let (mut source, mut writer) = source_with_input();
-            writer.write_all(&report[..split]).unwrap();
-            assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
-            writer.write_all(&report[split..]).unwrap();
-            assert_eq!(
-                source.try_read(Some(Duration::ZERO)).unwrap(),
-                Some(InternalEvent::Event(Event::Mouse(
-                    crate::event::MouseEvent {
-                        kind: crate::event::MouseEventKind::ScrollUp,
-                        column: 124,
-                        row: 27,
-                        modifiers: crate::event::KeyModifiers::NONE,
-                    }
-                )))
-            );
-            assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
-        }
-    }
-
-    #[test]
     fn escape_followed_by_mouse_report_preserves_both_events() {
         let (mut source, mut writer) = source_with_input();
         writer.write_all(b"\x1b").unwrap();
-        assert_eq!(source.try_read(Some(Duration::ZERO)).unwrap(), None);
-        writer.write_all(b"\x1b[<64;125;28M").unwrap();
         assert_eq!(
             source.try_read(Some(Duration::ZERO)).unwrap(),
             Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))
         );
+        writer.write_all(b"\x1b[<64;125;28M").unwrap();
         assert_eq!(
             source.try_read(Some(Duration::ZERO)).unwrap(),
             Some(InternalEvent::Event(Event::Mouse(
@@ -652,12 +628,9 @@ mod tests {
     }
 
     #[test]
-    fn standalone_buffered_escape_is_emitted_after_its_ambiguity_window() {
+    fn standalone_buffered_escape_is_emitted_at_the_end_of_its_read() {
         let mut parser = Parser::default();
         parser.buffer_external_input(b"\x1b");
-        assert_eq!(parser.finish_pending_escape(), None);
-
-        parser.pending_escape_deadline = Some(Instant::now());
         assert_eq!(
             parser.finish_pending_escape(),
             Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))

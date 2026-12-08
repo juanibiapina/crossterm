@@ -371,7 +371,7 @@ pub struct PendingColorReplies {
 /// replies retire their slots immediately.
 ///
 /// While a reply is outstanding, an ambiguous Escape or Alt+] may wait until the
-/// budget expires. Once the reader observes the normal keyboard timeout, it delivers
+/// budget expires. Once the reader has consumed all queued input, it delivers
 /// the key as soon as the next bytes rule out an OSC reply. A numeric selector
 /// followed by a semicolon identifies a reply.
 ///
