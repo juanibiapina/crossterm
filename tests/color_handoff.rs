@@ -50,8 +50,9 @@ fn acknowledgement_releases_the_query_deadline_for_literal_escape() {
         ("query-alt", b"\x1b]"),
     ] {
         let mut terminal = Terminal::start(case);
-        terminal.wait_for(b"\x1b[c");
-        let mut response = b"\x1b[?1;2c".to_vec();
+        // The batch's DA1 and the handoff's own.
+        terminal.wait_for_count(b"\x1b[c", 2);
+        let mut response = b"\x1b[?1;2c\x1b[?1;2c".to_vec();
         response.extend_from_slice(key);
         terminal.write(&response);
         terminal.wait_for(b"HANDOFF_DONE");
@@ -59,6 +60,21 @@ fn acknowledgement_releases_the_query_deadline_for_literal_escape() {
         terminal.wait_for(b"HANDOFF_SUCCESS");
         assert!(terminal.child.wait().unwrap().success());
     }
+}
+
+#[test]
+fn handoff_during_a_batch_waits_for_its_own_acknowledgement() {
+    let mut terminal = Terminal::start("query-two");
+    terminal.wait_for_count(b"\x1b[c", 2);
+    // The first DA1 reply ends the batch, not the handoff.
+    terminal.write(b"\x1b[?1;2c");
+    terminal.pump(Duration::from_millis(150));
+    assert!(!terminal.output.windows(12).any(|s| s == b"HANDOFF_DONE"));
+    terminal.write(b"\x1b[?1;2c\x1b");
+    terminal.wait_for(b"HANDOFF_DONE");
+    terminal.write(b"x");
+    terminal.wait_for(b"HANDOFF_SUCCESS");
+    assert!(terminal.child.wait().unwrap().success());
 }
 
 #[test]
@@ -78,6 +94,9 @@ fn handoff_child() {
         .unwrap();
         let stream = crossterm::event::TerminalEventStream::default();
         assert!(stream.prepare_color_query());
+        // A batch ends with DA1.
+        print!("\x1b[c");
+        std::io::stdout().flush().unwrap();
         drop(stream);
     }
     let mut handoff = ColorReportHandoff::default();
@@ -85,7 +104,9 @@ fn handoff_child() {
         assert!(!handoff.drain(Duration::from_millis(120)).unwrap());
         println!("HANDOFF_TIMEOUT");
     }
-    let timeout = if case.starts_with("query-") {
+    let timeout = if case == "query-two" {
+        Duration::from_secs(2)
+    } else if case.starts_with("query-") {
         Duration::from_millis(200)
     } else {
         Duration::from_secs(2)
@@ -93,7 +114,7 @@ fn handoff_child() {
     assert!(handoff.drain(timeout).unwrap());
     println!("HANDOFF_DONE");
     let expected = match case.as_str() {
-        "query-escape" => Event::Key(KeyCode::Esc.into()),
+        "query-escape" | "query-two" => Event::Key(KeyCode::Esc.into()),
         "query-alt" => Event::Key(event::KeyEvent::new(
             KeyCode::Char(']'),
             event::KeyModifiers::ALT,
@@ -179,6 +200,20 @@ impl Terminal {
                     Ok(count) => self.output.extend_from_slice(&buffer[..count]),
                 }
             }
+        }
+    }
+
+    fn wait_for_count(&mut self, bytes: &[u8], count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self
+            .output
+            .windows(bytes.len())
+            .filter(|s| *s == bytes)
+            .count()
+            < count
+        {
+            self.pump(Duration::from_millis(10));
+            assert!(Instant::now() < deadline, "missing {count}x {bytes:?}");
         }
     }
 

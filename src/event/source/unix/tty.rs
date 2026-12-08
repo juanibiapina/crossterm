@@ -487,8 +487,9 @@ impl Parser {
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
                     #[cfg(feature = "event-stream")]
-                    if matches!(ie, InternalEvent::ColorSchemeReporting(_)) {
-                        self.color_queries.finish();
+                    if self.ends_color_query_batch(&ie) {
+                        self.buffer.clear();
+                        continue;
                     }
                     if let InternalEvent::OscColor { slot, .. } = &ie {
                         self.startup_colors.finish(*slot);

@@ -99,7 +99,8 @@ pub(crate) trait EventSource: Sync + Send {
     #[cfg(all(unix, feature = "event-stream"))]
     fn can_query(&self) -> bool;
 
-    /// Give a possible OSC color prefix time to finish until the status reply.
+    /// Give a possible color or status reply prefix time to finish until the
+    /// batch's DA1 reply.
     #[cfg(all(unix, feature = "event-stream"))]
     fn expect_color_replies(&mut self);
 

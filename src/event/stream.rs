@@ -218,13 +218,16 @@ impl TerminalEventStream {
         self.check_query(|reader| reader.can_query())
     }
 
-    /// Prepare a batch ending in one mode 2031 status request.
+    /// Prepare a batch ending in one primary device attributes (DA1) request,
+    /// `CSI c`.
     ///
     /// Call this for every batch, including status-only probes to check mode
-    /// ownership. On success, send the batch immediately. While replies are
-    /// outstanding, a fragmented OSC 10/11 selector gets up to two seconds from
-    /// the latest query. An ambiguous legacy Escape or Alt+] may wait until that
-    /// deadline or until all status replies arrive, whichever comes first.
+    /// ownership. On success, send the batch immediately. The reader consumes the
+    /// batch's DA1 reply; the stream does not deliver it. While replies are
+    /// outstanding, a fragmented OSC 10/11 selector or DECRPM reply gets up to
+    /// two seconds from the latest query. An ambiguous legacy Escape or Alt+] may
+    /// wait until that deadline or until every batch's DA1 reply arrives,
+    /// whichever comes first.
     /// On failure, retry before the next stream poll as with [`Self::can_query`].
     pub fn prepare_color_query(&self) -> bool {
         self.check_query(|reader| reader.prepare_color_query())
@@ -280,7 +283,9 @@ impl Stream for TerminalEventStream {
 ///
 /// Drop the event stream first. If the application enabled mode 2031, disable it
 /// and flush the output before draining. Use this only on terminals that answer
-/// primary device attributes (DA1) in order, with no other DA1 queries in flight.
+/// primary device attributes (DA1) in order, with no DA1 queries in flight other
+/// than those ending batches prepared with
+/// [`TerminalEventStream::prepare_color_query`].
 #[cfg(unix)]
 #[derive(Debug, Default)]
 pub struct ColorReportHandoff {

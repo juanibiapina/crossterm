@@ -1,7 +1,9 @@
 //! A legacy Alt+] key and an OSC reply both begin with ESC ]. With no reply
 //! outstanding, a lone ESC or ESC ] at the end of a read is a key: the reader
 //! has already consumed every queued byte, so nothing else can follow it.
-//! While a startup or live reply is outstanding, the key is held instead.
+//! While a startup or live reply is outstanding, the key is held instead. A
+//! live color query batch ends with DA1, and its reply ends the hold. A held
+//! Escape followed by [ ? is a split DECRPM or DA1 reply.
 //! Replayed partial OSC 10/11 selectors get the reply budget across the
 //! startup-reader handoff. After the keyboard deadline (the end of the read),
 //! only an OSC selector can still claim a key held for a startup or live reply.
@@ -20,6 +22,12 @@ fn is_color_prefix(input: &[u8]) -> bool {
     !input.is_empty() && (b"\x1b]10;".starts_with(input) || b"\x1b]11;".starts_with(input))
 }
 
+/// DECRPM and DA1 replies both begin with ESC [ ?.
+#[cfg(feature = "event-stream")]
+fn is_private_reply_prefix(input: &[u8]) -> bool {
+    !input.is_empty() && b"\x1b[?".starts_with(input)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum EscapeKey {
     Escape,
@@ -36,12 +44,19 @@ pub(super) struct ColorQueries {
 #[cfg(feature = "event-stream")]
 impl ColorQueries {
     pub(super) fn begin(&mut self) {
-        // A key deadline can expire while its batch's status is still in flight.
+        // A batch whose budget ran out lost its DA1 reply. Counting it would
+        // hold Escape for every later batch.
+        if self
+            .deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            self.pending = 0;
+        }
         self.pending = self.pending.saturating_add(1);
         self.deadline = Some(Instant::now() + OSC_REPLY_TIMEOUT);
     }
 
-    pub(super) fn finish(&mut self) {
+    fn finish(&mut self) {
         self.pending = self.pending.saturating_sub(1);
         if self.pending == 0 {
             self.deadline = None;
@@ -49,8 +64,9 @@ impl ColorQueries {
     }
 
     fn prefix_deadline(&self, input: &[u8]) -> Option<Instant> {
-        self.deadline
-            .filter(|deadline| *deadline > Instant::now() && is_color_prefix(input))
+        self.deadline.filter(|deadline| {
+            *deadline > Instant::now() && (is_color_prefix(input) || is_private_reply_prefix(input))
+        })
     }
 }
 
@@ -121,9 +137,25 @@ impl Parser {
             }
             // No reply can follow: resolve the key at the end of this read.
             [0x1b] | [0x1b, b']', ..] => Duration::ZERO,
+            // A held Escape followed by [ may still be a split DECRPM or DA1 reply.
+            [0x1b, b'['] if self.startup_colors.held_key.is_some() => Duration::ZERO,
             _ => return,
         };
         self.pending_escape_deadline = Some(Instant::now() + delay);
+    }
+
+    /// Whether `event` is the DA1 reply that ends an outstanding color query
+    /// batch. The reader consumes it, so a handoff's own DA1 reply is the
+    /// first one it sees.
+    #[cfg(feature = "event-stream")]
+    pub(super) fn ends_color_query_batch(&mut self, event: &InternalEvent) -> bool {
+        if !matches!(event, InternalEvent::PrimaryDeviceAttributes)
+            || self.color_queries.pending == 0
+        {
+            return false;
+        }
+        self.color_queries.finish();
+        true
     }
 
     /// Return the latest deadline for a startup or live query that could match this prefix.
@@ -157,6 +189,9 @@ impl Parser {
             // prefix. This includes duplicate replies and other OSC commands.
             match (self.buffer.as_slice(), byte) {
                 (b"\x1b", b']') | ([0x1b, b']', ..], b'0'..=b'9') => {}
+                (b"\x1b", b'[') if self.color_reply_deadline().is_some() => {}
+                // ESC [ ? starts a DECRPM or DA1 reply, never typing.
+                (b"\x1b[", b'?') => self.startup_colors.held_key = None,
                 ([0x1b, b']', _, ..], b';') => self.startup_colors.held_key = None,
                 _ => self.resolve_pending_escape(),
             }
@@ -421,6 +456,106 @@ mod tests {
     }
 
     #[cfg(feature = "event-stream")]
+    fn escape() -> InternalEvent {
+        InternalEvent::Event(Event::Key(KeyCode::Esc.into()))
+    }
+
+    #[cfg(feature = "event-stream")]
+    fn read_all(reader: &mut super::super::UnixInternalEventSource) -> Vec<InternalEvent> {
+        std::iter::from_fn(|| reader.try_read(Some(Duration::from_millis(100))).unwrap()).collect()
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn outstanding_color_query_holds_escape_until_its_da1_reply() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_color_replies();
+        writer.write_all(b"\x1b[?2031;1$y").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_secs(1))).unwrap(),
+            Some(InternalEvent::ColorSchemeReporting(1))
+        );
+        // The batch is outstanding until its DA1 reply.
+        writer.write_all(b"\x1b").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_millis(60))).unwrap(),
+            None
+        );
+        writer.write_all(b"\x1b[?62;22c").unwrap();
+        // The reader consumes the batch's DA1 reply.
+        assert_eq!(read_all(&mut reader), [escape()]);
+        writer.write_all(b"\x1b").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(escape())
+        );
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn split_private_replies_stay_replies() {
+        for (reply, expected) in [
+            (
+                b"\x1b[?2031;1$y".as_slice(),
+                vec![InternalEvent::ColorSchemeReporting(1)],
+            ),
+            (b"\x1b[?62;22c", vec![]),
+        ] {
+            for gap in [0, 30] {
+                let (mut reader, mut writer) = super::super::tests::source_with_input();
+                reader.expect_color_replies();
+                writer.write_all(&reply[..1]).unwrap();
+                let mut events: Vec<_> = reader
+                    .try_read(Some(Duration::from_millis(gap)))
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                writer.write_all(&reply[1..]).unwrap();
+                events.extend(read_all(&mut reader));
+                assert_eq!(events, expected, "reply {reply:?}, gap {gap} ms");
+            }
+        }
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn held_escape_then_bracket_is_typing() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_color_replies();
+        writer.write_all(b"\x1b").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::from_millis(30))).unwrap(),
+            None
+        );
+        writer.write_all(b"[x").unwrap();
+        assert_eq!(
+            read_all(&mut reader),
+            [
+                escape(),
+                key('[', KeyModifiers::NONE),
+                key('x', KeyModifiers::NONE)
+            ]
+        );
+    }
+
+    #[cfg(feature = "event-stream")]
+    #[test]
+    fn lost_batch_reply_does_not_hold_later_batches() {
+        let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_color_replies();
+        // The first batch's reply never arrives and its budget runs out.
+        reader.parser.color_queries.deadline = Some(Instant::now());
+        reader.expect_color_replies();
+        writer.write_all(b"\x1b[?62;22c").unwrap();
+        assert_eq!(read_all(&mut reader), []);
+        writer.write_all(b"\x1b").unwrap();
+        assert_eq!(
+            reader.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(escape())
+        );
+    }
+
+    #[cfg(feature = "event-stream")]
     #[test]
     fn live_color_query_preserves_typing_and_interrupts_after_escape() {
         let mut parser = Parser::default();
@@ -439,45 +574,6 @@ mod tests {
             assert_eq!(parser.next(), Some(key(c, KeyModifiers::CONTROL)));
         }
         assert_eq!(parser.next(), None);
-    }
-
-    #[cfg(feature = "event-stream")]
-    #[test]
-    fn outstanding_color_query_protects_the_selector_until_its_status_reply() {
-        let (mut reader, mut writer) = super::super::tests::source_with_input();
-        reader.expect_color_replies();
-        // Expiry restores the keyboard timeout without cancelling an in-flight status.
-        reader.parser.color_queries.deadline = Some(Instant::now());
-        writer.write_all(b"\x1b]").unwrap();
-        assert_eq!(
-            reader.try_read(Some(Duration::from_secs(1))).unwrap(),
-            Some(alt_bracket())
-        );
-        reader.expect_color_replies();
-        writer.write_all(b"\x1b[?2031;1$y\x1b]").unwrap();
-        assert_eq!(
-            reader.try_read(Some(Duration::from_secs(1))).unwrap(),
-            Some(InternalEvent::ColorSchemeReporting(1))
-        );
-        assert_eq!(
-            reader.try_read(Some(Duration::from_millis(60))).unwrap(),
-            None
-        );
-        writer
-            .write_all(b"11;rgb:ff/ff/ff\x07\x1b[?2031;1$y\x1b]")
-            .unwrap();
-        let reply = parse_event(b"\x1b]11;rgb:ff/ff/ff\x07", false).unwrap();
-        for event in [
-            reply,
-            Some(InternalEvent::ColorSchemeReporting(1)),
-            Some(alt_bracket()),
-        ] {
-            assert_eq!(
-                reader.try_read(Some(Duration::from_secs(1))).unwrap(),
-                event
-            );
-        }
-        assert_eq!(reader.try_read(Some(Duration::ZERO)).unwrap(), None);
     }
 
     #[test]
@@ -526,10 +622,19 @@ mod tests {
 
     #[cfg(feature = "event-stream")]
     #[test]
-    fn handoff_releases_a_key_buffered_after_the_marker_when_a_status_was_lost() {
+    fn handoff_marker_follows_the_batch_reply_and_releases_a_held_key() {
         let (mut reader, mut writer) = super::super::tests::source_with_input();
+        reader.expect_startup_color_replies(
+            crate::event::PendingColorReplies {
+                foreground: true,
+                background: false,
+            },
+            Duration::from_secs(1),
+        );
         reader.expect_color_replies();
-        writer.write_all(b"\x1b[?62;22c\x1b]").unwrap();
+        // The batch's DA1 reply, the handoff marker, and a key held for the
+        // startup reply.
+        writer.write_all(b"\x1b[?62;22c\x1b[?62;22c\x1b]").unwrap();
         assert_eq!(
             reader.try_read(Some(Duration::from_secs(1))).unwrap(),
             Some(InternalEvent::PrimaryDeviceAttributes)
